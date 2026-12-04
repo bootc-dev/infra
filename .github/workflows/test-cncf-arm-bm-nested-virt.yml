@@ -1,0 +1,183 @@
+name: Test CNCF ARM BM nested virt
+
+# Throwaway probe for https://github.com/bootc-dev/infra/issues/311.
+# Not for merge. A push to test/cncf-arm-bm-nested-virt requests the CNCF
+# Oracle ARM bare-metal runner and checks host KVM, which bcvk to-disk needs.
+#
+# Consumer label from cncf/automation: runs-on: cncf-ubuntu-bm-arm
+# (AutoscalingRunnerSet name; extra label on the set is cncf-ubuntu-24.04-bm-arm).
+
+on:
+  push:
+    branches:
+      - test/cncf-arm-bm-nested-virt
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cncf-arm-bm-nested-virt-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nested-virt:
+    name: cncf-ubuntu-bm-arm kvm probe
+    runs-on: cncf-ubuntu-bm-arm
+    timeout-minutes: 20
+    steps:
+      - name: Probe host KVM
+        run: |
+          set -euo pipefail
+
+          shape="unknown"
+          region="unknown"
+          feat_nv2="absent"
+          runner_user_kvm="no"
+          qemu_kvm="no"
+
+          echo "=== runner env ==="
+          echo "RUNNER_NAME=${RUNNER_NAME:-}"
+          echo "RUNNER_ARCH=${RUNNER_ARCH:-}"
+          echo "RUNNER_OS=${RUNNER_OS:-}"
+          uname -a
+          . /etc/os-release
+          echo "PRETTY_NAME=${PRETTY_NAME:-}"
+          nproc
+          free -h
+          lscpu
+
+          echo "=== OCI instance metadata ==="
+          set +e
+          meta=$(curl -fsS -m 5 -H "Authorization: Bearer Oracle" http://169.254.169.254/opc/v2/instance/)
+          meta_rc=$?
+          set -e
+          if [ "$meta_rc" -eq 0 ]; then
+            echo "$meta" | python3 -c 'import json,sys; d=json.load(sys.stdin); keys=("displayName","shape","region","availabilityDomain","faultDomain","timeCreated");
+          print("\n".join(f"{k}={d.get(k)}" for k in keys))'
+            shape=$(echo "$meta" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("shape") or "unknown")')
+            region=$(echo "$meta" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("region") or "unknown")')
+          else
+            echo "no OCI metadata (curl exit ${meta_rc})"
+          fi
+
+          echo "=== cpu features ==="
+          awk '/^Features/ {print; exit}' /proc/cpuinfo || true
+          if grep -qw nv2 /proc/cpuinfo; then
+            feat_nv2="present"
+          fi
+          echo "FEAT_NV2=${feat_nv2}"
+          for f in /sys/module/kvm/parameters/nested /sys/module/kvm_arm/parameters/nested; do
+            if [ -r "$f" ]; then
+              echo "$f=$(cat "$f")"
+            fi
+          done
+
+          echo "=== kvm device ==="
+          sudo modprobe kvm || true
+          if [ ! -c /dev/kvm ]; then
+            echo "FAIL: /dev/kvm missing after modprobe kvm"
+            ls -l /dev/kvm || true
+            exit 1
+          fi
+          ls -l /dev/kvm
+          id
+          getent group kvm || true
+
+          echo "=== kvm ioctl ==="
+          # _IO(KVMIO, n) with KVMIO=0xAE. Same encoding on aarch64 and x86_64.
+          if python3 - <<'PY'
+          import fcntl, os
+          KVM_GET_API_VERSION = 0xAE00
+          KVM_CREATE_VM = 0xAE01
+          fd = os.open("/dev/kvm", os.O_RDWR | os.O_CLOEXEC)
+          api = fcntl.ioctl(fd, KVM_GET_API_VERSION, 0)
+          print(f"KVM_GET_API_VERSION={api}")
+          if api != 12:
+              raise SystemExit(f"unexpected KVM API version {api}")
+          vm = fcntl.ioctl(fd, KVM_CREATE_VM, 0)
+          print(f"KVM_CREATE_VM fd={vm}")
+          os.close(vm)
+          os.close(fd)
+          print("runner user kvm: ok")
+          PY
+          then
+            runner_user_kvm="yes"
+          else
+            echo "runner user cannot use /dev/kvm; retrying with sudo"
+            sudo python3 - <<'PY'
+          import fcntl, os
+          KVM_GET_API_VERSION = 0xAE00
+          KVM_CREATE_VM = 0xAE01
+          fd = os.open("/dev/kvm", os.O_RDWR | os.O_CLOEXEC)
+          api = fcntl.ioctl(fd, KVM_GET_API_VERSION, 0)
+          print(f"KVM_GET_API_VERSION={api}")
+          if api != 12:
+              raise SystemExit(f"unexpected KVM API version {api}")
+          vm = fcntl.ioctl(fd, KVM_CREATE_VM, 0)
+          print(f"KVM_CREATE_VM fd={vm}")
+          os.close(vm)
+          os.close(fd)
+          print("root kvm: ok")
+          PY
+          fi
+
+          echo "=== qemu kvm accel ==="
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq qemu-system-arm
+          # A missing accelerator fails immediately. A working one waits for a guest,
+          # so timeout 124 is the success signal.
+          set +e
+          timeout 15s qemu-system-aarch64 \
+            -machine virt,gic-version=3,accel=kvm \
+            -cpu host \
+            -m 128 \
+            -nographic \
+            -serial null \
+            -monitor none \
+            -display none
+          rc=$?
+          set -e
+          echo "qemu exit=${rc}"
+          if [ "$rc" -eq 124 ] || [ "$rc" -eq 0 ]; then
+            qemu_kvm="yes"
+          else
+            echo "qemu as runner user failed; retrying with sudo"
+            set +e
+            sudo timeout 15s qemu-system-aarch64 \
+              -machine virt,gic-version=3,accel=kvm \
+              -cpu host \
+              -m 128 \
+              -nographic \
+              -serial null \
+              -monitor none \
+              -display none
+            rc=$?
+            set -e
+            echo "sudo qemu exit=${rc}"
+            if [ "$rc" -eq 124 ] || [ "$rc" -eq 0 ]; then
+              qemu_kvm="yes"
+            fi
+          fi
+
+          {
+            echo "## CNCF ARM BM nested virt probe"
+            echo
+            echo "| check | result |"
+            echo "| --- | --- |"
+            echo "| runner | \`${RUNNER_NAME:-unknown}\` |"
+            echo "| arch | \`${RUNNER_ARCH:-unknown}\` |"
+            echo "| shape | \`${shape}\` |"
+            echo "| region | \`${region}\` |"
+            echo "| /dev/kvm | yes |"
+            echo "| runner user kvm | ${runner_user_kvm} |"
+            echo "| FEAT_NV2 | ${feat_nv2} |"
+            echo "| qemu kvm accel | ${qemu_kvm} |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          echo "SUMMARY shape=${shape} region=${region} dev_kvm=yes runner_user_kvm=${runner_user_kvm} feat_nv2=${feat_nv2} qemu_kvm=${qemu_kvm}"
+          if [ "$qemu_kvm" != "yes" ]; then
+            echo "FAIL: /dev/kvm exists but qemu could not use the kvm accelerator"
+            exit 1
+          fi
+          echo "PASS: host kvm works on this runner"
