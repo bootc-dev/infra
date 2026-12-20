@@ -3,7 +3,7 @@
     "_renovate": "datasource=docker depName=quay.io/fedora/fedora-bootc",
     "name": "fedora-bootc",
     "tag": "45",
-    "source": "quay.io/fedora/fedora-bootc:45@sha256:4596329e844352be6376d17e9e4b0d2935fac4375a6410610a1fc34418a60d31"
+    "source": "quay.io/fedora/fedora-bootc:45@sha256:123ba25fbe86f4936a5a4d62766aaaabf24588275c98f2ba45070da790206786"
   },
   {
     "_renovate": "datasource=docker depName=quay.io/centos-bootc/centos-bootc",
